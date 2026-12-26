@@ -1,12 +1,11 @@
+
 import pandas as pd
 import re
 
 
 def normalize(value):
-    """یکسان‌سازی حروف فارسی و عربی"""
     if value is None:
         return ""
-
     text = str(value).strip()
     text = text.replace("ي", "ی").replace("ك", "ک")
     text = text.replace("\u200c", "").replace("‌", "")
@@ -14,22 +13,18 @@ def normalize(value):
 
 
 def number(value, default=0):
-    """تبدیل عدد فارسی، عربی و انگلیسی به عدد"""
     if value is None:
         return default
 
-    text = str(value).strip()
+    text = normalize(value)
     if not text or text.lower() in ("nan", "none", "-"):
         return default
 
-    digits = "۰۱۲۳۴۵۶۷۸۹"
-    arabic_digits = "٠١٢٣٤٥٦٧٨٩"
+    for i, d in enumerate("۰۱۲۳۴۵۶۷۸۹"):
+        text = text.replace(d, str(i))
 
-    for i, digit in enumerate(digits):
-        text = text.replace(digit, str(i))
-
-    for i, digit in enumerate(arabic_digits):
-        text = text.replace(digit, str(i))
+    for i, d in enumerate("٠١٢٣٤٥٦٧٨٩"):
+        text = text.replace(d, str(i))
 
     text = text.replace(",", "").replace("٬", "").replace("٫", ".")
     text = re.sub(r"[^\d.\-]", "", text)
@@ -40,54 +35,47 @@ def number(value, default=0):
         return default
 
 
-def find_column(df, possible_names):
-    """پیدا کردن نام ستون با توجه به نام‌های احتمالی"""
+def find_column(df, names):
     columns = {
-        normalize(column).lower(): column
-        for column in df.columns
+        normalize(c).lower(): c
+        for c in df.columns
     }
 
-    for name in possible_names:
+    for name in names:
         key = normalize(name).lower()
         if key in columns:
             return columns[key]
 
-    for normalized_name, original_name in columns.items():
-        for name in possible_names:
+    for normalized, original in columns.items():
+        for name in names:
             key = normalize(name).lower()
-            if key and key in normalized_name:
-                return original_name
+            if key and key in normalized:
+                return original
 
     return None
 
 
 def fetch():
-    """
-    دریافت قراردادهای اختیار معامله اهرم.
-    خروجی هر ردیف:
-    [نماد، قیمت اعمال تومان، روز باقی‌مانده،
-     قیمت خرید ریال، حجم خرید، قیمت فروش ریال،
-     حجم فروش، اندازه قرارداد، قیمت اهرم تومان]
-    """
-
     try:
         import tseopt
-        df = tseopt.get_all_options_data()
-    except Exception as error:
+        raw = tseopt.get_all_options_data()
+    except Exception as e:
         raise RuntimeError(
-            "دریافت اطلاعات از سامانه بورس ناموفق بود: " + str(error)
+            "خطا در ارتباط با منبع اطلاعات بورس: " + str(e)
         )
 
-    if df is None or len(df) == 0:
-        raise RuntimeError("اطلاعات قراردادها دریافت نشد.")
+    if raw is None:
+        raise RuntimeError("منبع بورس هیچ اطلاعاتی برنگرداند.")
 
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
+    try:
+        df = raw.copy() if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+    except Exception as e:
+        raise RuntimeError("تبدیل اطلاعات بورس ناموفق بود: " + str(e))
 
     if df.empty:
-        raise RuntimeError("جدول اطلاعات قراردادها خالی است.")
+        raise RuntimeError("جدول اطلاعات بورس خالی است.")
 
-    columns = {
+    cols = {
         "symbol": find_column(df, [
             "نماد", "نماد اختیار", "symbol", "ticker"
         ]),
@@ -101,9 +89,6 @@ def fetch():
         "days": find_column(df, [
             "روز مانده", "روزهای باقی مانده", "روز تا سررسید",
             "days", "days_to_maturity"
-        ]),
-        "expiry": find_column(df, [
-            "تاریخ سررسید", "سررسید", "expiry", "expiration"
         ]),
         "ask": find_column(df, [
             "قیمت خرید", "قیمت بهترین خرید", "best_buy",
@@ -133,21 +118,23 @@ def fetch():
         "type": find_column(df, [
             "نوع اختیار", "نوع قرارداد", "option_type",
             "type", "contract_type"
-        ]),
+        ])
     }
 
-    if columns["symbol"] is None:
+    if cols["symbol"] is None:
         raise RuntimeError(
-            "ستون نماد در اطلاعات دریافتی پیدا نشد. "
-            "نام ستون‌های داده با نسخه برنامه سازگار نیست."
+            "ستون نماد پیدا نشد. ستون‌های دریافتی: "
+            + ", ".join(str(c) for c in df.columns)
         )
 
     results = []
+    found_symbols = []
 
     for _, record in df.iterrows():
-        symbol = normalize(record.get(columns["symbol"], ""))
+        symbol = normalize(record.get(cols["symbol"], ""))
+        if not symbol:
+            continue
 
-        # فقط نمادهای موردنظر
         if symbol.startswith("طهرم"):
             option_type = "put"
         elif symbol.startswith("ضهرم"):
@@ -155,71 +142,66 @@ def fetch():
         else:
             continue
 
-        # اگر ستون دارایی پایه وجود داشته باشد، فقط اهرم پذیرفته شود
-        if columns["underlying"] is not None:
-            underlying = normalize(record.get(columns["underlying"], ""))
+        found_symbols.append(symbol)
+
+        if cols["underlying"] is not None:
+            underlying = normalize(record.get(cols["underlying"], ""))
             if underlying and "اهرم" not in underlying:
                 continue
 
-        # بررسی نوع قرارداد، در صورت وجود اطلاعات نوع
-        if columns["type"] is not None:
-            raw_type = normalize(record.get(columns["type"], "")).lower()
+        if cols["type"] is not None:
+            raw_type = normalize(record.get(cols["type"], "")).lower()
 
             if raw_type:
                 if option_type == "put":
-                    valid_type = (
+                    valid = (
                         "put" in raw_type
                         or raw_type in ("p", "فروش", "اختیار فروش")
                     )
                 else:
-                    valid_type = (
+                    valid = (
                         "call" in raw_type
                         or raw_type in ("c", "خرید", "اختیار خرید")
                     )
 
-                if not valid_type:
+                if not valid:
                     continue
 
-        def get_value(column_name, default=0):
-            column = columns.get(column_name)
+        def get(name, default=0):
+            column = cols[name]
             if column is None:
                 return default
             return number(record.get(column), default)
 
-        strike = get_value("strike")
-        days = get_value("days")
-        ask = get_value("ask")
-        bid = get_value("bid")
-        ask_volume = get_value("ask_volume")
-        bid_volume = get_value("bid_volume")
-        size = get_value("size", 1000)
-        spot = get_value("spot")
-
-        # اگر اندازه قرارداد در داده‌ها نبود
-        if size <= 0:
-            size = 1000
-
-        # قیمت اعمال و قیمت دارایی پایه باید مشخص باشند
+        strike = get("strike")
         if strike <= 0:
             continue
 
-        # اگر قیمت دارایی پایه در داده‌ها نبود، مقدار صفر می‌ماند
+        size = get("size", 1000)
+        if size <= 0:
+            size = 1000
+
         results.append([
             symbol,
             strike,
-            days,
-            ask,
-            ask_volume,
-            bid,
-            bid_volume,
+            get("days"),
+            get("ask"),
+            get("ask_volume"),
+            get("bid"),
+            get("bid_volume"),
             size,
-            spot
+            get("spot")
         ])
 
     if not results:
         raise RuntimeError(
-            "قراردادی با نماد طهرم یا ضهرم برای اهرم پیدا نشد. "
-            "ممکن است نام نمادها یا ستون‌های اطلاعات بورس تغییر کرده باشد."
+            "اطلاعات دریافت شد اما قرارداد قابل استفاده پیدا نشد. "
+            "تعداد کل ردیف‌ها: "
+            + str(len(df))
+            + " | نمادهای طهرم/ضهرم پیدا شده: "
+            + str(found_symbols[:20])
+            + " | ستون‌ها: "
+            + ", ".join(str(c) for c in df.columns)
         )
 
     return results
